@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <include domain="sharedpref" path="." />
+    <include domain="file" path="." />
+    <exclude domain="sharedpref" path="jarvis_estado.xml" />
+    <exclude domain="sharedpref" path="sesion_tungsteno.xml" />
+    <exclude domain="file" path="diagnostico_sensible.bin" />
+    <exclude domain="file" path="diagnostico_sensible.bin.corrupto" />
+</full-backup-content>

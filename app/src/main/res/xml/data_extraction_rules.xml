@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <cloud-backup disableIfNoEncryptionCapabilities="true">
+        <include domain="sharedpref" path="." />
+        <include domain="file" path="respaldo_automatico.json" />
+        <exclude domain="sharedpref" path="jarvis_estado.xml" />
+        <exclude domain="sharedpref" path="sesion_tungsteno.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <include domain="sharedpref" path="." />
+        <include domain="file" path="respaldo_automatico.json" />
+        <exclude domain="sharedpref" path="jarvis_estado.xml" />
+        <exclude domain="sharedpref" path="sesion_tungsteno.xml" />
+    </device-transfer>
+</data-extraction-rules>

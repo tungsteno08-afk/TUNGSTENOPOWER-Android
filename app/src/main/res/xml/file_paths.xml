@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <cache-path name="presupuestos_pdf" path="presupuestos/" />
+    <cache-path name="beta_export" path="beta_export/" />
+</paths>
