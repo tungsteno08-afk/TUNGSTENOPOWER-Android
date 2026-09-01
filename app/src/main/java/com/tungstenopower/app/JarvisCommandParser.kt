@@ -26,6 +26,7 @@ internal data class InformeTecnicoVoz(
     val descripcion: String,
     val fecha: String,
     val importeCobrado: Double,
+    val cobradoConfirmado: Boolean,
     val datosTecnicos: DatosTecnicosTrabajo
 )
 
@@ -149,33 +150,49 @@ internal object JarvisCommandParser {
     fun informeTecnicoSolicitado(texto: String): InformeTecnicoVoz? {
         val original = texto.trim()
         val limpio = normalizar(original)
-        if (!Regex("""\binforme\s+tecnico\b""").containsMatchIn(limpio)) return null
+        val verbosAccion = """instal[eé]|repar[eé]|arregl[eé]|revis[eé]|cambi[eé]|hice\s+mantenimiento"""
+        
+        val esInforme = Regex("""\binforme\s+tecnico\b""").containsMatchIn(limpio) || 
+                       Regex("""\b($verbosAccion)\b""").containsMatchIn(limpio) ||
+                       (limpio.contains("mano de obra") || limpio.contains("materiales") || limpio.contains("le cobre"))
 
-        val cliente = Regex(
-            """(?i)(?:le\s+)?trabaj\p{L}*\s+(?:al\s+cliente|para\s+el\s+cliente|a|para)\s+(.+?)(?=\s+(?:le\s+)?(?:repar|arregl|revis|instal|hic|realic|cambi)\p{L}*)"""
-        ).find(original)?.groupValues?.getOrNull(1)?.trim(' ', ',', '.') ?: return null
+        if (!esInforme) return null
+
+        val clienteMatch = Regex(
+            """(?i)(?:al\s+cliente|para\s+el\s+cliente|a|para)\s+([a-záéíóúñ\s]+?)(?=\s+(?:le\s+)?(?:repar|arregl|revis|instal|hic|realic|cambi|cobr|factur|me\s+pago|un|el|la|en|por)\b|$)"""
+        ).find(original)
+        
+        var cliente = clienteMatch?.groupValues?.getOrNull(1)?.trim(' ', ',', '.') ?: "Cliente Desconocido"
+
+        // Si no se encontró con el patrón "a [cliente]", intentamos buscar al principio de la frase
+        if (cliente == "Cliente Desconocido") {
+            val inicio = original.split(" ").take(3).joinToString(" ")
+            if (!Regex("""\b($verbosAccion|le|el|un|una)\b""", RegexOption.IGNORE_CASE).containsMatchIn(inicio)) {
+                cliente = Regex("""^([a-záéíóúñ\s]+?)(?=\s+(?:le\s+)?(?:repar|arregl|revis|instal|hic|realic|cambi|cobr|factur|me\s+pago)\b|$)""", RegexOption.IGNORE_CASE)
+                    .find(original)?.groupValues?.getOrNull(1)?.trim(' ', ',', '.') ?: "Cliente Desconocido"
+            }
+        }
 
         val equipo = Regex(
-            """(?i)(?:repar\p{L}*|arregl\p{L}*|revis\p{L}*|instal\p{L}*|hice\s+mantenimiento\s+(?:a|en))\s+(?:el|la|un|una)?\s*(.+?)(?=\s+(?:le\s+)?(?:cambi|reemplac|cobr|factur)\p{L}*|$)"""
-        ).find(original)?.groupValues?.getOrNull(1)?.trim(' ', ',', '.') ?: return null
+            """(?i)(?:repar\p{L}*|arregl\p{L}*|revis\p{L}*|instal\p{L}*|hice\s+mantenimiento\s+(?:a|en))\s+(?:el|la|un|una)?\s*([a-záéíóúñ\s]+?)(?=\s+(?:al\s+cliente|para\s+el\s+cliente|a|para|le\s+)?(?:cambi|reemplac|cobr|factur|me\s+pago)\b|$)"""
+        ).find(original)?.groupValues?.getOrNull(1)?.trim(' ', ',', '.') ?: "Equipo Desconocido"
 
         val descripcion = Regex(
-            """(?i)((?:repar\p{L}*|arregl\p{L}*|revis\p{L}*|instal\p{L}*|hice\s+mantenimiento|realic\p{L}*).+?)(?=\s+(?:le\s+)?(?:cobr|factur)\p{L}*|$)"""
+            """(?i)((?:repar\p{L}*|arregl\p{L}*|revis\p{L}*|instal\p{L}*|hice\s+mantenimiento|realic\p{L}*).+?)(?=\s+(?:le\s+)?(?:cobr|factur|me\s+pago|a|para)\p{L}*|$)"""
         ).find(original)?.groupValues?.getOrNull(1)?.trim(' ', ',', '.')
-            ?: "Trabajo realizado en $equipo"
-        val importe = extraerImporteCobrado(original)
+            ?: "Trabajo realizado"
+        
+        val mePago = Regex("""\bme\s+pag[oó]\b""", RegexOption.IGNORE_CASE).containsMatchIn(original)
         val datosReconocidos = AnalizadorTecnico.analizar(original)
-        val datos = datosReconocidos.copy(
-            total = importe.takeIf { it > 0.0 } ?: datosReconocidos.total
-        )
 
         return InformeTecnicoVoz(
-            cliente = cliente,
-            equipo = equipo.replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.forLanguageTag("es-AR")) else it.toString() },
-            descripcion = descripcion.replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.forLanguageTag("es-AR")) else it.toString() },
+            cliente = cliente.trim(),
+            equipo = equipo.trim().replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.forLanguageTag("es-AR")) else it.toString() },
+            descripcion = descripcion.trim().replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.forLanguageTag("es-AR")) else it.toString() },
             fecha = fechaDelInforme(limpio),
-            importeCobrado = importe,
-            datosTecnicos = datos
+            importeCobrado = datosReconocidos.total,
+            cobradoConfirmado = mePago,
+            datosTecnicos = datosReconocidos
         )
     }
 
@@ -246,17 +263,7 @@ internal object JarvisCommandParser {
         return SimpleDateFormat("dd/MM/yyyy", Locale.forLanguageTag("es-AR")).format(calendario.time)
     }
 
-    private fun extraerImporteCobrado(texto: String): Double {
-        val enPesos = Regex(
-            """(?i)\b(?:le\s+)?(?:cobr[eé]|factur[eé])\s+(?:\$\s*)?(.+?)\s+pesos?\b"""
-        ).find(texto)?.groupValues?.getOrNull(1)
-        val numerico = Regex(
-            """(?i)\b(?:le\s+)?(?:cobr[eé]|factur[eé])\s+(?:\$\s*)?([\d.,]+)\b"""
-        ).find(texto)?.groupValues?.getOrNull(1)
-        return numeroEspanol(enPesos ?: numerico.orEmpty()) ?: 0.0
-    }
-
-    private fun numeroEspanol(valor: String): Double? {
+    internal fun interpretarComoNumero(valor: String): Double? {
         val limpio = normalizar(valor)
             .replace(Regex("""\b(?:de|pesos?|peso)\b"""), "")
             .replace(" ", "")

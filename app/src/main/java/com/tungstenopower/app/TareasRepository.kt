@@ -20,6 +20,7 @@ internal data class Tarea(
     val cargaRefrigeranteKg: Double = 0.0,
     val repuestos: String = "",
     val manoDeObra: Double = 0.0,
+    val materiales: Double = 0.0,
     val total: Double = 0.0,
     val realId: String = ""
 )

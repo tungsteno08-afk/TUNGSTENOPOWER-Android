@@ -149,6 +149,9 @@ internal fun TungstenoDashboardNuevo(
     tareasPendientes: List<TareaPendienteVista>,
     trabajos: List<TrabajoVista>,
     clientes: List<Cliente>,
+    clientesUnificados: List<ClienteUnificado> = emptyList(),
+    clientSearchQuery: String = "",
+    onClientSearchQueryChange: (String) -> Unit = {},
     equipos: List<Equipo>,
     facturas: List<Factura>,
     nombresModulos: NombresModulos,
@@ -437,9 +440,13 @@ internal fun TungstenoDashboardNuevo(
                 when (seccionActual) {
                     SeccionTitanio.CLIENTES -> PantallaClientesTitanio(
                         clientes = clientes,
+                        clientesUnificados = clientesUnificados,
+                        filtro = clientSearchQuery,
+                        onFiltroChange = onClientSearchQueryChange,
                         equipos = equipos,
                         trabajos = trabajos,
                         facturas = facturas,
+                        movimientos = movimientos,
                         clienteDetalleId = clienteDetalleId,
                         equipoDetalleId = equipoDetalleId,
                         onSeleccionarCliente = { clienteDetalleId = it; equipoDetalleId = null },
@@ -1926,7 +1933,7 @@ private fun abrirWhatsApp(context: Context, telefono: String) {
     if (numero.isBlank()) return
     val intent = Intent(
         Intent.ACTION_VIEW,
-        android.net.Uri.parse("https://wa.me/$numero")
+        android.net.Uri.parse("https://api.whatsapp.com/send?phone=$numero")
     ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     runCatching { context.startActivity(intent) }
 }
@@ -1934,9 +1941,13 @@ private fun abrirWhatsApp(context: Context, telefono: String) {
 @Composable
 private fun PantallaClientesTitanio(
     clientes: List<Cliente>,
+    clientesUnificados: List<ClienteUnificado>,
+    filtro: String,
+    onFiltroChange: (String) -> Unit,
     equipos: List<Equipo>,
     trabajos: List<TrabajoVista>,
     facturas: List<Factura>,
+    movimientos: List<MovimientoFinanciero>,
     clienteDetalleId: Int?,
     equipoDetalleId: Int?,
     onSeleccionarCliente: (Int) -> Unit,
@@ -1949,11 +1960,11 @@ private fun PantallaClientesTitanio(
     onGuardarFactura: (Factura) -> Unit,
     onCrearTrabajoEquipo: (TrabajoTecnicoNuevo) -> Unit
 ) {
-    val clienteDetalle = clientes.firstOrNull { it.id == clienteDetalleId }
+    val clienteDetalle = clientesUnificados.firstOrNull { it.id == clienteDetalleId }
     val equipoDetalle = equipos.firstOrNull { it.id == equipoDetalleId }
     if (clienteDetalle != null && equipoDetalle != null) {
         DetalleEquipoClienteTitanio(
-            cliente = clienteDetalle,
+            cliente = Cliente(clienteDetalle.id, clienteDetalle.nombre, clienteDetalle.telefono),
             equipo = equipoDetalle,
             trabajos = trabajos.filter {
                 it.cliente.equals(clienteDetalle.nombre, true) && it.equipo.equals(equipoDetalle.nombre, true)
@@ -1965,12 +1976,22 @@ private fun PantallaClientesTitanio(
     }
     if (clienteDetalle != null) {
         DetalleClienteTitanio(
-            cliente = clienteDetalle,
+            cliente = Cliente(
+                id = clienteDetalle.id,
+                nombre = clienteDetalle.nombre,
+                telefono = clienteDetalle.telefono,
+                direccion = clienteDetalle.direccion,
+                notas = clienteDetalle.notas,
+                empresa = clienteDetalle.empresa,
+                cuitDni = clienteDetalle.cuitDni,
+                condicionFiscal = clienteDetalle.condicionFiscal
+            ),
             equipos = equipos.filter { it.cliente.equals(clienteDetalle.nombre, true) },
             trabajosGenerales = trabajos.filter {
                 it.cliente.equals(clienteDetalle.nombre, true) && it.equipo.isBlank()
             },
             facturas = facturas.filter { it.cliente.equals(clienteDetalle.nombre, true) },
+            movimientos = movimientos.filter { it.concepto.contains(clienteDetalle.nombre, ignoreCase = true) },
             onVolver = onVolverDetalle,
             onSeleccionarEquipo = onSeleccionarEquipo,
             onGuardarEquipo = onGuardarEquipo,
@@ -2009,8 +2030,8 @@ private fun PantallaClientesTitanio(
         item {
             CabeceraModuloTitanio(
                 titulo = "Clientes",
-                subtitulo = "Contactos y datos de servicio",
-                cantidad = clientes.size,
+                subtitulo = "Lista unificada de taller y agenda",
+                cantidad = clientesUnificados.size,
                 onVolver = onVolver,
                 onNuevo = {
                     editor = Cliente(0, "")
@@ -2018,28 +2039,77 @@ private fun PantallaClientesTitanio(
                 }
             )
         }
-        item { BuscadorModuloTitanio(filtro, onCambio = { filtro = it }) }
-        if (visibles.isEmpty()) item { EstadoVacioTitanio("No hay clientes para mostrar") }
-        items(visibles.size, key = { visibles[it].id }) { indice ->
-            val cliente = visibles[indice]
+        item { BuscadorModuloTitanio(filtro, onCambio = onFiltroChange) }
+        if (clientesUnificados.isEmpty()) item { EstadoVacioTitanio("No hay clientes para mostrar") }
+        items(clientesUnificados.size, key = { "cu-${clientesUnificados[it].id}-${clientesUnificados[it].nombre}" }) { indice ->
+            val cliente = clientesUnificados[indice]
             Surface(
                 onClick = { onSeleccionarCliente(cliente.id) },
-                color = Color(0xFF0C1B28),
+                color = if (cliente.esDeAgenda) Color(0xFF07111A) else Color(0xFF0C1B28),
                 shape = RoundedCornerShape(18.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .border(1.dp, Color(0xFF36546A), RoundedCornerShape(18.dp))
+                    .border(1.dp, if (cliente.esDeAgenda) Color(0xFF233647) else Color(0xFF36546A), RoundedCornerShape(18.dp))
             ) {
-                Row(Modifier.padding(15.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text(cliente.nombre, color = TitanioTexto, fontWeight = FontWeight.Black, fontSize = 16.sp)
-                        if (cliente.empresa.isNotBlank()) Text(cliente.empresa, color = TitanioTexto, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                        if (cliente.telefono.isNotBlank()) Text(cliente.telefono, color = TitanioAzul, fontSize = 12.sp)
-                        if (cliente.direccion.isNotBlank()) Text(cliente.direccion, color = TitanioTextoSecundario, fontSize = 11.sp)
-                        if (cliente.notas.isNotBlank()) Text(cliente.notas, color = TitanioTextoSecundario, fontSize = 10.sp, maxLines = 2)
+                Column(Modifier.padding(15.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(cliente.nombre, color = TitanioTexto, fontWeight = FontWeight.Black, fontSize = 16.sp)
+                                if (cliente.esDeAgenda) {
+                                    Spacer(Modifier.width(8.dp))
+                                    Surface(color = TitanioAzul.copy(.15f), shape = RoundedCornerShape(4.dp)) {
+                                        Text("AGENDA", color = TitanioAzul, fontSize = 7.sp, fontWeight = FontWeight.Black, modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp))
+                                    }
+                                }
+                            }
+                            if (cliente.empresa.isNotBlank()) Text(cliente.empresa, color = TitanioTexto, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            if (cliente.telefono.isNotBlank()) Text(cliente.telefono, color = TitanioAzul, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                            if (cliente.ultimoServicio.isNotBlank()) {
+                                Text("Último: ${cliente.ultimoServicio} (${cliente.fechaUltimoServicio})", color = Color(0xFF42E8B1), fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                            } else {
+                                Text("Sin servicios registrados", color = TitanioTextoSecundario, fontSize = 9.sp)
+                            }
+                        }
+                        
+                        Row {
+                            if (cliente.telefono.isNotBlank()) {
+                                Surface(
+                                    onClick = { abrirWhatsApp(context, cliente.telefono) },
+                                    color = Color(0xFF123B31),
+                                    shape = CircleShape,
+                                    modifier = Modifier.size(36.dp).border(1.dp, Color(0xFF42E8B1), CircleShape)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Text("WA", color = Color(0xFF42E8B1), fontSize = 10.sp, fontWeight = FontWeight.Black)
+                                    }
+                                }
+                                Spacer(Modifier.width(8.dp))
+                                Surface(
+                                    onClick = { 
+                                        runCatching { context.startActivity(Intent(Intent.ACTION_DIAL, android.net.Uri.parse("tel:${cliente.telefono}")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+                                    },
+                                    color = TitanioAzul.copy(.15f),
+                                    shape = CircleShape,
+                                    modifier = Modifier.size(36.dp).border(1.dp, TitanioAzul, CircleShape)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Text("TEL", color = TitanioAzul, fontSize = 10.sp, fontWeight = FontWeight.Black)
+                                    }
+                                }
+                            }
+                        }
                     }
-                    TextButton(onClick = { editor = cliente }) { Text("EDITAR", color = TitanioAzul, fontSize = 9.sp) }
-                    TextButton(onClick = { eliminar = cliente }) { Text("BORRAR", color = Color(0xFFFF7181), fontSize = 9.sp) }
+                    if (!cliente.esDeAgenda) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                            TextButton(onClick = { editor = Cliente(cliente.id, cliente.nombre, cliente.telefono, cliente.direccion, cliente.notas, cliente.empresa, cliente.cuitDni, cliente.condicionFiscal) }) { Text("EDITAR", color = TitanioAzul, fontSize = 9.sp) }
+                            TextButton(onClick = { eliminar = Cliente(cliente.id, cliente.nombre) }) { Text("BORRAR", color = Color(0xFFFF7181), fontSize = 9.sp) }
+                        }
+                    } else {
+                        TextButton(onClick = { onSeleccionarCliente(cliente.id) }, modifier = Modifier.align(Alignment.End)) {
+                            Text("VINCULAR AL TALLER ›", color = TitanioAzul, fontSize = 9.sp, fontWeight = FontWeight.Black)
+                        }
+                    }
                 }
             }
         }
@@ -2167,6 +2237,7 @@ private fun DetalleClienteTitanio(
     equipos: List<Equipo>,
     trabajosGenerales: List<TrabajoVista>,
     facturas: List<Factura>,
+    movimientos: List<MovimientoFinanciero>,
     onVolver: () -> Unit,
     onSeleccionarEquipo: (Int) -> Unit,
     onGuardarEquipo: (Equipo) -> Unit,
@@ -2189,21 +2260,25 @@ private fun DetalleClienteTitanio(
                 onNuevo = { nuevoEquipo = true }
             )
         }
-        if (cliente.telefono.isNotBlank()) {
-            item {
+        item {
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Surface(
+                    onClick = { 
+                        runCatching { context.startActivity(Intent(Intent.ACTION_DIAL, android.net.Uri.parse("tel:${cliente.telefono}")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+                    },
+                    color = TitanioAzul.copy(.15f),
+                    shape = RoundedCornerShape(15.dp),
+                    modifier = Modifier.weight(1f).border(1.dp, TitanioAzul, RoundedCornerShape(15.dp))
+                ) {
+                    Text("LLAMAR", color = TitanioAzul, fontWeight = FontWeight.Black, textAlign = TextAlign.Center, modifier = Modifier.padding(13.dp))
+                }
                 Surface(
                     onClick = { abrirWhatsApp(context, cliente.telefono) },
                     color = Color(0xFF123B31),
                     shape = RoundedCornerShape(15.dp),
-                    modifier = Modifier.fillMaxWidth().border(1.dp, Color(0xFF42E8B1), RoundedCornerShape(15.dp))
+                    modifier = Modifier.weight(1f).border(1.dp, Color(0xFF42E8B1), RoundedCornerShape(15.dp))
                 ) {
-                    Text(
-                        "WHATSAPP  ·  ${cliente.telefono}",
-                        color = Color(0xFF42E8B1),
-                        fontWeight = FontWeight.Black,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.padding(13.dp)
-                    )
+                    Text("WHATSAPP", color = Color(0xFF42E8B1), fontWeight = FontWeight.Black, textAlign = TextAlign.Center, modifier = Modifier.padding(13.dp))
                 }
             }
         }
@@ -2233,26 +2308,12 @@ private fun DetalleClienteTitanio(
                 )
             }
         }
-        item { Text("EQUIPOS", color = TitanioTextoSecundario, fontWeight = FontWeight.Black, fontSize = 10.sp, letterSpacing = 1.4.sp) }
-        if (equipos.isEmpty()) item { EstadoVacioTitanio("Este cliente todavía no tiene equipos") }
-        items(equipos.size, key = { equipos[it].id }) { indice ->
-            val equipo = equipos[indice]
-            Surface(
-                onClick = { onSeleccionarEquipo(equipo.id) },
-                color = Color(0xFF0C1B28),
-                shape = RoundedCornerShape(18.dp),
-                modifier = Modifier.fillMaxWidth().border(1.dp, TitanioAzul.copy(.65f), RoundedCornerShape(18.dp))
-            ) {
-                Column(Modifier.padding(15.dp)) {
-                    Text(equipo.nombre, color = TitanioTexto, fontWeight = FontWeight.Black, fontSize = 16.sp)
-                    Text(listOf(equipo.marcaModelo, equipo.serie).filter(String::isNotBlank).joinToString(" · ").ifBlank { "Sin datos técnicos" }, color = TitanioTextoSecundario, fontSize = 11.sp)
-                    Text(listOf(equipo.refrigerante, equipo.ubicacion, equipo.fechaInstalacion).filter(String::isNotBlank).joinToString(" · "), color = TitanioTextoSecundario, fontSize = 10.sp)
-                    Text("VER EQUIPO E HISTORIAL  ›", color = TitanioAzul, fontWeight = FontWeight.Bold, fontSize = 10.sp)
-                }
-            }
+        item { Text("HISTORIAL UNIFICADO", color = TitanioAzul, fontWeight = FontWeight.Black, fontSize = 10.sp, letterSpacing = 1.4.sp) }
+        
+        if (facturas.isEmpty() && movimientos.isEmpty() && trabajosGenerales.isEmpty() && equipos.isEmpty()) {
+            item { EstadoVacioTitanio("Sin historial registrado") }
         }
-        item { Text("PAGOS Y SALDOS", color = TitanioTextoSecundario, fontWeight = FontWeight.Black, fontSize = 10.sp, letterSpacing = 1.4.sp) }
-        if (facturas.isEmpty()) item { EstadoVacioTitanio("No hay importes pendientes para este cliente") }
+
         items(facturas.size, key = { "pago-${facturas[it].id}" }) { indice ->
             val factura = facturas[indice]
             val entregado = if (factura.cobrada) factura.importe else factura.entregado.coerceIn(0.0, factura.importe)
@@ -2274,17 +2335,52 @@ private fun DetalleClienteTitanio(
                             ResumenImporteTitanio("SALDO", saldo, Color(0xFFFFC867), Modifier.weight(1f))
                         }
                     }
-                    Text("Total: ${importeArgentino(factura.importe)} · TOCAR PARA REGISTRAR PAGO", color = TitanioTextoSecundario, fontSize = 9.sp)
+                    Text("${factura.vencimiento} · Total: ${importeArgentino(factura.importe)}", color = TitanioTextoSecundario, fontSize = 9.sp)
                 }
             }
         }
+
+        items(movimientos.size, key = { "mov-${movimientos[it].id}" }) { indice ->
+            val mov = movimientos[indice]
+            val color = if (mov.tipo == TipoMovimientoFinanciero.INGRESO) Color(0xFF4AAEFF) else Color(0xFFFF6276)
+            Surface(color = Color(0xFF0A1825), shape = RoundedCornerShape(14.dp)) {
+                Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(if (mov.tipo == TipoMovimientoFinanciero.INGRESO) "+" else "−", color = color, fontSize = 18.sp, fontWeight = FontWeight.Black)
+                    Spacer(Modifier.width(10.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(mov.concepto, color = TitanioTexto, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        Text(mov.fecha, color = TitanioTextoSecundario, fontSize = 9.sp)
+                    }
+                    Text(importeArgentino(mov.importe), color = color, fontSize = 11.sp, fontWeight = FontWeight.Black)
+                }
+            }
+        }
+
         if (trabajosGenerales.isNotEmpty()) {
-            item { Text("TRABAJOS GENERALES DEL CLIENTE", color = TitanioTextoSecundario, fontWeight = FontWeight.Black, fontSize = 10.sp, letterSpacing = 1.1.sp) }
             items(trabajosGenerales.size, key = { "general-${trabajosGenerales[it].id}" }) { indice ->
                 TrabajoEquipoFilaTitanio(trabajosGenerales[indice])
             }
         }
+
+        item { Spacer(Modifier.height(8.dp)) }
+        item { Text("EQUIPOS REGISTRADOS", color = TitanioTextoSecundario, fontWeight = FontWeight.Black, fontSize = 10.sp, letterSpacing = 1.4.sp) }
+        items(equipos.size, key = { "eq-${equipos[it].id}" }) { indice ->
+            val equipo = equipos[indice]
+            Surface(
+                onClick = { onSeleccionarEquipo(equipo.id) },
+                color = Color(0xFF0C1B28),
+                shape = RoundedCornerShape(18.dp),
+                modifier = Modifier.fillMaxWidth().border(1.dp, TitanioAzul.copy(.65f), RoundedCornerShape(18.dp))
+            ) {
+                Column(Modifier.padding(15.dp)) {
+                    Text(equipo.nombre, color = TitanioTexto, fontWeight = FontWeight.Black, fontSize = 16.sp)
+                    Text(listOf(equipo.marcaModelo, equipo.serie).filter(String::isNotBlank).joinToString(" · ").ifBlank { "Sin datos técnicos" }, color = TitanioTextoSecundario, fontSize = 11.sp)
+                    Text("VER HISTORIAL TÉCNICO  ›", color = TitanioAzul, fontWeight = FontWeight.Bold, fontSize = 10.sp)
+                }
+            }
+        }
     }
+
     if (nuevoEquipo) {
         var nombre by remember { mutableStateOf("") }
         var marcaModelo by remember { mutableStateOf("") }

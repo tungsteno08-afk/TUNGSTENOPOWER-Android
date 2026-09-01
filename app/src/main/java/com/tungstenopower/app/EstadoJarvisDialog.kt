@@ -72,11 +72,12 @@ internal fun EstadoJarvisDialog(
                 EstadoLinea(
                     "Ubicación",
                     when {
-                        ubicacionPrecisa -> "Precisa"
+                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && context.tienePermiso(Manifest.permission.ACCESS_BACKGROUND_LOCATION) -> "Siempre (OK)"
+                        ubicacionPrecisa -> "Solo en uso (Limitado)"
                         ubicacionAproximada -> "Aproximada"
                         else -> "Sin permiso"
                     },
-                    ubicacionPrecisa || ubicacionAproximada
+                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && context.tienePermiso(Manifest.permission.ACCESS_BACKGROUND_LOCATION)) || ubicacionPrecisa || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
                 )
                 EstadoLinea("Alarmas", if (alarmasExactas) "Preparadas" else "Limitadas", alarmasExactas)
                 EstadoLinea(

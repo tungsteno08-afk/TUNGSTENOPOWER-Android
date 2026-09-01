@@ -7,11 +7,12 @@ internal data class DatosTecnicosTrabajo(
     val cargaRefrigeranteKg: Double = 0.0,
     val repuestos: String = "",
     val manoDeObra: Double = 0.0,
+    val materiales: Double = 0.0,
     val total: Double = 0.0
 ) {
     fun tieneDatos(): Boolean = presionAlta.isNotBlank() || presionBaja.isNotBlank() ||
         refrigerante.isNotBlank() || cargaRefrigeranteKg > 0.0 || repuestos.isNotBlank() ||
-        manoDeObra > 0.0 || total > 0.0
+        manoDeObra > 0.0 || materiales > 0.0 || total > 0.0
 }
 
 internal data class TrabajoTecnicoNuevo(
@@ -55,13 +56,17 @@ internal object AnalizadorTecnico {
         val carga = Regex(
             """\b(?:carg(?:a|ado|ué|ue)|refrigerante)\s*(?:de|:)?\s*(\d+(?:[.,]\d+)?)\s*(?:kg|kilos?)\b""",
             opcionesRegex
-        ).find(texto)?.groupValues?.getOrNull(1)?.numeroFlexible() ?: 0.0
+        ).find(texto)?.groupValues?.getOrNull(1)?.let { numeroFlexible(it) } ?: 0.0
         val encontrados = repuestosConocidos
             .filter { texto.contains(it, ignoreCase = true) }
             .map { if (it == "valvula") "válvula" else if (it == "relé") "relay" else it }
             .distinct()
-        val manoObra = importeDespuesDe(texto, """mano\s+de\s+obra""")
-        val total = importeDespuesDe(texto, """(?:total|cobr[eé]|importe)""")
+        val manoObra = encontrarImporte(texto, """mano\s+de\s+[oa]bra""")
+        val materiales = encontrarImporte(texto, """materiales""")
+        val totalReconocido = encontrarImporte(texto, """(?:total|cobr[eé]|importe)""")
+
+        val totalSuma = manoObra + materiales
+        val total = if (totalSuma > totalReconocido) totalSuma else totalReconocido
 
         return DatosTecnicosTrabajo(
             presionAlta = alta,
@@ -70,6 +75,7 @@ internal object AnalizadorTecnico {
             cargaRefrigeranteKg = carga,
             repuestos = encontrados.joinToString(", "),
             manoDeObra = manoObra,
+            materiales = materiales,
             total = total
         )
     }
@@ -85,32 +91,43 @@ internal object AnalizadorTecnico {
         }
     }
 
-    private fun importeDespuesDe(texto: String, etiqueta: String): Double = Regex(
-        """\b$etiqueta\s*(?:de|:|\$)?\s*\$?\s*([\d.,]+)""",
-        opcionesRegex
-    ).find(texto)?.groupValues?.getOrNull(1)?.numeroFlexible() ?: 0.0
+    private fun encontrarImporte(texto: String, etiqueta: String): Double {
+        val despues = Regex("""\b$etiqueta\s*(?:de|:|\$)?\s*\$?\s*([a-z0-9.,]+)""", opcionesRegex)
+            .find(texto)?.groupValues?.getOrNull(1)?.let { numeroFlexible(it) }
+        if (despues != null && despues > 0.0) return despues
 
-    private fun String.numeroFlexible(): Double? {
-        val limpio = trim().replace(" ", "")
+        return Regex("""([a-z0-9.,]+)\s*(?:\$)?\s*de\s+$etiqueta\b""", opcionesRegex)
+            .find(texto)?.groupValues?.getOrNull(1)?.let { numeroFlexible(it) } ?: 0.0
+    }
+
+    private fun numeroFlexible(valor: String): Double? {
+        val limpio = valor.trim().replace(" ", "")
         if (limpio.isBlank()) return null
-        val normalizado = when {
-            limpio.contains('.') && limpio.contains(',') -> {
-                if (limpio.lastIndexOf(',') > limpio.lastIndexOf('.')) {
-                    limpio.replace(".", "").replace(',', '.')
-                } else limpio.replace(",", "")
+        
+        // Si ya es numérico puro, lo procesamos directamente
+        if (limpio.matches(Regex("""[\d.,]+"""))) {
+            val normalizado = when {
+                limpio.contains('.') && limpio.contains(',') -> {
+                    if (limpio.lastIndexOf(',') > limpio.lastIndexOf('.')) {
+                        limpio.replace(".", "").replace(',', '.')
+                    } else limpio.replace(",", "")
+                }
+                limpio.count { it == '.' } > 1 -> limpio.replace(".", "")
+                limpio.count { it == ',' } > 1 -> limpio.replace(",", "")
+                limpio.contains(',') -> {
+                    val decimales = limpio.substringAfterLast(',').length
+                    if (decimales in 1..2) limpio.replace(',', '.') else limpio.replace(",", "")
+                }
+                limpio.contains('.') -> {
+                    val decimales = limpio.substringAfterLast('.').length
+                    if (decimales == 3) limpio.replace(".", "") else limpio
+                }
+                else -> limpio
             }
-            limpio.count { it == '.' } > 1 -> limpio.replace(".", "")
-            limpio.count { it == ',' } > 1 -> limpio.replace(",", "")
-            limpio.contains(',') -> {
-                val decimales = limpio.substringAfterLast(',').length
-                if (decimales in 1..2) limpio.replace(',', '.') else limpio.replace(",", "")
-            }
-            limpio.contains('.') -> {
-                val decimales = limpio.substringAfterLast('.').length
-                if (decimales == 3) limpio.replace(".", "") else limpio
-            }
-            else -> limpio
+            return normalizado.toDoubleOrNull()
         }
-        return normalizado.toDoubleOrNull()
+
+        // Si no es numérico puro, usamos el motor de JarvisCommandParser (que maneja palabras)
+        return JarvisCommandParser.interpretarComoNumero(valor)
     }
 }

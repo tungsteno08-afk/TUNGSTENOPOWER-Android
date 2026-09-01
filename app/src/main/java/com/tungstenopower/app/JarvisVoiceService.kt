@@ -73,12 +73,13 @@ class JarvisVoiceService : Service(), RecognitionListener, LocationListener {
             ConfiguracionAplicacion.modoConduccionActivo(context)
     }
 
-    private enum class Fase { ACTIVACION, ORDEN }
+    private enum class Fase { ACTIVACION, ORDEN, PREGUNTA_COBRO, CONFIRMACION_INFORME }
 
     private val handler = Handler(Looper.getMainLooper())
     private val audioManager by lazy { getSystemService(AudioManager::class.java) }
     private val locationManager by lazy { getSystemService(LocationManager::class.java) }
     private var reconocedor: SpeechRecognizer? = null
+    private var informePendiente: InformeTecnicoVoz? = null
     private val controlador = ControladorEstadoJarvis(
         onCambioEstado = { estado, motivo ->
             handler.post { sincronizarEstadoConInterfaz(estado) }
@@ -254,7 +255,7 @@ class JarvisVoiceService : Service(), RecognitionListener, LocationListener {
             STATE_PROCESSING -> "Procesando la orden"
             STATE_AUDIO_PAUSED -> "En pausa mientras otra aplicación usa el audio"
             STATE_ERROR -> "La escucha necesita atención"
-            STATE_DRIVING_MONITORING -> "Modo conducción: esperando superar 20 km/h"
+            STATE_DRIVING_MONITORING -> "Modo conducción: esperando superar 15 km/h"
             else -> "Dictado finalizado"
         }
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -339,7 +340,7 @@ class JarvisVoiceService : Service(), RecognitionListener, LocationListener {
         DiagnosticoJarvis.actualizarUbicacion(velocidadKmH, location.provider)
         Log.i(TAG, "Modo conducción: velocidad=${"%.1f".format(velocidadKmH)} km/h proveedor=${location.provider}")
         when {
-            velocidadKmH > 20f -> {
+            velocidadKmH > 15f -> {
                 debajoDeUmbralDesde = 0L
                 if (!escuchaConduccionActiva) activarEscuchaConduccion()
             }
@@ -625,9 +626,19 @@ class JarvisVoiceService : Service(), RecognitionListener, LocationListener {
         controlador.transicionarA(EstadoMic.PROCESANDO, "Procesando resultados del dictado", idSesion)
         val texto = opciones.firstOrNull().orEmpty()
         DiagnosticoJarvis.registrarFrase(texto)
+
+        if (fase == Fase.CONFIRMACION_INFORME) {
+            manejarRespuestaConfirmacion(texto)
+            return
+        }
+
+        if (fase == Fase.PREGUNTA_COBRO) {
+            manejarRespuestaCobro(texto)
+            return
+        }
+
         JarvisCommandParser.informeTecnicoSolicitado(texto)?.let { informe ->
-            registrarInformeTecnico(informe)
-            finalizarDictado()
+            iniciarConfirmacionInforme(informe)
             return
         }
         JarvisCommandParser.clienteSolicitado(texto)?.let { cliente ->
@@ -763,6 +774,145 @@ class JarvisVoiceService : Service(), RecognitionListener, LocationListener {
         finalizarDictado()
     }
 
+    private fun iniciarConfirmacionInforme(informe: InformeTecnicoVoz) {
+        informePendiente = informe
+        fase = Fase.CONFIRMACION_INFORME
+
+        val motor = voz
+        if (!vozLista || motor == null) {
+            registrarInformeTecnico(informe)
+            finalizarDictado()
+            return
+        }
+
+        val totalFormateado = java.text.NumberFormat.getCurrencyInstance(java.util.Locale.forLanguageTag("es-AR")).format(informe.importeCobrado)
+        val mensaje = if (informe.cliente == "Cliente Desconocido") {
+            "Entendí un informe de ${informe.equipo} por $totalFormateado, pero no capturé el cliente. ¿Es correcto?"
+        } else {
+            "¿Confirma el informe para ${informe.cliente} por un total de $totalFormateado?"
+        }
+
+        controlador.transicionarA(EstadoMic.RESPONDIENDO, "Confirmando informe")
+        salidaPropiaHasta = SystemClock.elapsedRealtime() + 10_000L
+        motor.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+            override fun onStart(utteranceId: String?) = Unit
+            override fun onDone(utteranceId: String?) {
+                handler.post { comenzarEscucha() }
+            }
+            @Deprecated("Deprecated in Java")
+            override fun onError(utteranceId: String?) {
+                handler.post { registrarInformeTecnico(informe); finalizarDictado() }
+            }
+        })
+        motor.speak(mensaje, TextToSpeech.QUEUE_FLUSH, null, "confirmacion_informe")
+    }
+
+    private fun manejarRespuestaConfirmacion(texto: String) {
+        val informe = informePendiente ?: return
+        val limpio = JarvisCommandParser.normalizar(texto)
+
+        if (limpio in setOf("si", "correcto", "confirmo", "dale", "bueno", "afirmativo", "ok")) {
+            if (informe.importeCobrado > 0 && !informe.cobradoConfirmado) {
+                preguntarPorCobro(informe)
+            } else {
+                registrarInformeTecnico(informe)
+                hablarYFinalizar("Informe registrado correctamente.")
+            }
+        } else if (limpio.contains("no") || limpio.contains("error") || limpio.contains("mal")) {
+            informePendiente = null
+            hablarYFinalizar("Entendido, operación cancelada.")
+        } else {
+            // Intentar extraer un nuevo cliente si el usuario dijo un nombre
+            val nuevoCliente = texto.trim().takeIf { it.length > 3 && !it.contains(" ") || it.split(" ").size <= 3 }
+            if (nuevoCliente != null && (informe.cliente == "Cliente Desconocido" || limpio.contains("es para"))) {
+                val clienteLimpio = nuevoCliente.replace(Regex("(?i)es para "), "").trim()
+                val actualizado = informe.copy(cliente = clienteLimpio)
+                iniciarConfirmacionInforme(actualizado)
+            } else {
+                hablarYFinalizar("No entendí la confirmación. Por favor, intente de nuevo.")
+            }
+        }
+    }
+
+    private fun preguntarPorCobro(informe: InformeTecnicoVoz) {
+        informePendiente = informe
+        fase = Fase.PREGUNTA_COBRO
+        
+        val motor = voz
+        if (!vozLista || motor == null) {
+            registrarInformeTecnico(informe)
+            finalizarDictado()
+            return
+        }
+        
+        controlador.transicionarA(EstadoMic.RESPONDIENDO, "Preguntando por cobro")
+        salidaPropiaHasta = SystemClock.elapsedRealtime() + 10_000L
+        motor.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+            override fun onStart(utteranceId: String?) = Unit
+            override fun onDone(utteranceId: String?) {
+                handler.post {
+                    comenzarEscucha()
+                }
+            }
+            @Deprecated("Deprecated in Java")
+            override fun onError(utteranceId: String?) {
+                handler.post { registrarInformeTecnico(informe); finalizarDictado() }
+            }
+        })
+        motor.speak("¿Cobraste el trabajo?", TextToSpeech.QUEUE_FLUSH, null, "pregunta_cobro")
+    }
+
+    private fun manejarRespuestaCobro(texto: String) {
+        val informe = informePendiente ?: return
+        val limpio = JarvisCommandParser.normalizar(texto)
+        
+        when {
+            limpio in setOf("si", "me pago", "lo cobre", "afirmativo", "claro") -> {
+                registrarInformeTecnico(informe.copy(cobradoConfirmado = true))
+                hablarYFinalizar("Excelente, ya registré el ingreso.")
+            }
+            limpio.contains("entrego") || limpio.contains("pago") || limpio.contains("dio") -> {
+                // Posible pago parcial: "me entregó 100000 y en 15 días el resto"
+                val importeParcial = Regex("""(\d[\d.]*(?:,\d{1,2})?)""").find(limpio)?.groupValues?.get(1)
+                    ?.replace(".", "")?.replace(',', '.')?.toDoubleOrNull() ?: 0.0
+                
+                if (importeParcial > 0) {
+                    val resto = (informe.importeCobrado - importeParcial).coerceAtLeast(0.0)
+                    registrarInformeTecnico(informe.copy(importeCobrado = importeParcial, cobradoConfirmado = true))
+                    
+                    if (resto > 0) {
+                        // Agregar tarea pendiente por el resto
+                        val actuales = AgendaLocal.cargar(this).toMutableList()
+                        val cal = java.util.Calendar.getInstance()
+                        cal.add(java.util.Calendar.DAY_OF_YEAR, 15)
+                        val fechaFutura = java.text.SimpleDateFormat("dd/MM/yyyy", java.util.Locale.forLanguageTag("es-AR")).format(cal.time)
+
+                        actuales.add(Tarea(
+                            id = (actuales.maxOfOrNull { it.id } ?: 0) + 1,
+                            descripcion = "Cobrar saldo de $resto a ${informe.cliente}",
+                            cliente = informe.cliente,
+                            hora = "Sin hora",
+                            fecha = fechaFutura
+                        ))
+                        AgendaLocal.guardar(this, actuales)
+                        sendBroadcast(Intent(ACTION_TASKS_CHANGED).setPackage(packageName))
+                        hablarYFinalizar("Registrado el pago parcial de $importeParcial. Agendé cobrar el resto para más adelante.")
+                    } else {
+                        hablarYFinalizar("Entendido, pago completo registrado.")
+                    }
+                } else {
+                    registrarInformeTecnico(informe.copy(importeCobrado = 0.0, cobradoConfirmado = false))
+                    hablarYFinalizar("Entendido, queda como deuda.")
+                }
+            }
+            else -> {
+                registrarInformeTecnico(informe.copy(importeCobrado = 0.0, cobradoConfirmado = false))
+                hablarYFinalizar("Entendido, queda pendiente el cobro.")
+            }
+        }
+        informePendiente = null
+    }
+
     private fun registrarInformeTecnico(informe: InformeTecnicoVoz) {
         val clientes = OperacionesLocal.cargarClientes(this).toMutableList()
         val consultaCliente = JarvisCommandParser.normalizar(informe.cliente)
@@ -848,6 +998,7 @@ class JarvisVoiceService : Service(), RecognitionListener, LocationListener {
                     cargaRefrigeranteKg = datos.cargaRefrigeranteKg,
                     repuestos = datos.repuestos,
                     manoDeObra = datos.manoDeObra,
+                    materiales = datos.materiales,
                     total = informe.importeCobrado.takeIf { it > 0.0 } ?: datos.total
                 )
             )

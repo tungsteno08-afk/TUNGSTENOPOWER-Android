@@ -115,43 +115,58 @@ object SmartVoiceDispatcher {
         for (clave in palabrasClave) {
             val idx = texto.indexOf(clave)
             if (idx != -1) {
-                val sub = texto.substring(maxOf(0, idx - 30), minOf(texto.length, idx + 40))
-                val m = extraerMontoRobusto(sub)
-                if (m > 0) return m
+                // Obtenemos todos los candidatos a montos con sus posiciones
+                val candidatos = extraerMontosConPosicion(texto)
+                if (candidatos.isEmpty()) continue
+                
+                // Buscamos el monto cuya posición absoluta sea más cercana a la palabra clave
+                val mejor = candidatos.minByOrNull { Math.abs(it.second - idx) }
+                
+                // Solo lo aceptamos si está a una distancia razonable (máximo 40 caracteres)
+                if (mejor != null && Math.abs(mejor.second - idx) < 45) {
+                    return mejor.first
+                }
             }
         }
         return 0.0
     }
 
+    private fun extraerMontosConPosicion(texto: String): List<Pair<Double, Int>> {
+        val candidates = mutableListOf<Pair<Double, Int>>()
+
+        // 1. Patrón "mil" (Prioritario en voz)
+        val pMil = Pattern.compile("""(\d+(?:[.,]\d+)?)\s*mil""", Pattern.CASE_INSENSITIVE)
+        val mMil = pMil.matcher(texto)
+        while (mMil.find()) {
+            val raw = mMil.group(1) ?: continue
+            val valNum = raw.replace(',', '.').toDoubleOrNull() ?: 0.0
+            val valor = if (valNum < 1000) valNum * 1000 else valNum
+            candidates.add(valor to mMil.start())
+        }
+
+        // 2. Patrón con símbolo $ o palabra "pesos"
+        val pCurr = Pattern.compile("""(?:\$|\bpesos\b)\s*(\d+(?:[.,]\d+)?)|(\d+(?:[.,]\d+)?)\s*(?:pesos|\$)""", Pattern.CASE_INSENSITIVE)
+        val mCurr = pCurr.matcher(texto)
+        while (mCurr.find()) {
+            val raw = mCurr.group(1) ?: mCurr.group(2) ?: continue
+            val clean = raw.replace(".", "").replace(",", "")
+            clean.toDoubleOrNull()?.let { candidates.add(it to mCurr.start()) }
+        }
+
+        // 3. Números de 4 a 9 dígitos (posibles montos sin símbolo)
+        val pLarge = Pattern.compile("""\b(\d{4,9})\b""")
+        val mLarge = pLarge.matcher(texto)
+        while (mLarge.find()) {
+            val raw = mLarge.group(1) ?: continue
+            raw.toDoubleOrNull()?.let { candidates.add(it to mLarge.start()) }
+        }
+
+        return candidates
+    }
+
     private fun extraerMontoRobusto(texto: String): Double {
-        val milMatch = Regex("""(\d+(?:[.,]\d+)?)\s*mil""", RegexOption.IGNORE_CASE).find(texto)
-        if (milMatch != null) {
-            val valNum = milMatch.groupValues[1].replace(',', '.').toDoubleOrNull() ?: 0.0
-            return if (valNum < 1000) valNum * 1000 else valNum
-        }
-
-        val candidates = mutableListOf<Double>()
-        val pCurr = Pattern.compile("""(?:\$|\bpesos\b)\s*(\d+(?:[.,]\d+)?)|(\d+(?:[.,]\d+)?)\s*(?:pesos|\$)""", Pattern.CASE_INSENSITIVE).matcher(texto)
-        while (pCurr.find()) {
-            val raw = pCurr.group(1) ?: pCurr.group(2) ?: continue
-            val clean = raw.replace(".", "").replace(",", "")
-            clean.toDoubleOrNull()?.let { candidates.add(it) }
-        }
-
-        val pThousand = Pattern.compile("""\b(\d{1,3}[.,]\d{3}(?:[.,]\d{3})*)\b""").matcher(texto)
-        while (pThousand.find()) {
-            val raw = pThousand.group(1) ?: continue
-            val clean = raw.replace(".", "").replace(",", "")
-            clean.toDoubleOrNull()?.let { candidates.add(it) }
-        }
-
-        val pLarge = Pattern.compile("""\b(\d{4,9})\b""").matcher(texto)
-        while (pLarge.find()) {
-            val raw = pLarge.group(1) ?: continue
-            raw.toDoubleOrNull()?.let { candidates.add(it) }
-        }
-
-        return candidates.maxOrNull() ?: 0.0
+        val candidatos = extraerMontosConPosicion(texto)
+        return candidatos.maxOfOrNull { it.first } ?: 0.0
     }
 
     fun extraerNombreCliente(texto: String): String? {

@@ -45,7 +45,25 @@ internal data class MasterUiState(
     val movimientos: List<MovimientoFinanciero> = emptyList(),
     val pagos: List<PagoProgramado> = emptyList(),
     val nombresModulos: NombresModulos = NombresModulos(),
-    val allContacts: List<ContactItem> = emptyList()
+    val allContacts: List<ContactItem> = emptyList(),
+    val isSpeaking: Boolean = false,
+    val clientSearchQuery: String = "",
+    val clientesUnificados: List<ClienteUnificado> = emptyList()
+)
+
+internal data class ClienteUnificado(
+    val id: Int,
+    val nombre: String,
+    val telefono: String,
+    val direccion: String = "",
+    val notas: String = "",
+    val empresa: String = "",
+    val cuitDni: String = "",
+    val condicionFiscal: String = "",
+    val esDeAgenda: Boolean = false,
+    val ultimoServicio: String = "",
+    val fechaUltimoServicio: String = "",
+    val realId: String = ""
 )
 
 internal class MainViewModel(application: Application) : AndroidViewModel(application), LocationListener, TextToSpeech.OnInitListener {
@@ -81,6 +99,11 @@ internal class MainViewModel(application: Application) : AndroidViewModel(applic
             textToSpeech?.language = locale
             textToSpeech?.setPitch(1.0f)
             textToSpeech?.setSpeechRate(1.05f)
+            textToSpeech?.setOnUtteranceProgressListener(object : android.speech.tts.UtteranceProgressListener() {
+                override fun onStart(utteranceId: String?) { _uiState.update { it.copy(isSpeaking = true) } }
+                override fun onDone(utteranceId: String?) { _uiState.update { it.copy(isSpeaking = false) } }
+                override fun onError(utteranceId: String?) { _uiState.update { it.copy(isSpeaking = false) } }
+            })
         }
     }
 
@@ -143,11 +166,173 @@ internal class MainViewModel(application: Application) : AndroidViewModel(applic
                 _uiState.update { it.copy(pagos = entities.map { it.toPago() }) }
             }
         }
+
+        // Observación Combinada para Clientes Unificados
+        viewModelScope.launch {
+            combine(
+                jarvisDao.getAllClientes(),
+                _uiState.map { it.allContacts }.distinctUntilChanged(),
+                _uiState.map { it.clientSearchQuery }.distinctUntilChanged(),
+                jarvisDao.getAllMovimientos(),
+                taskDao.getAllTasksFlow()
+            ) { dbClients, contacts, query, movimientos, tasks ->
+                val unificados = mutableListOf<ClienteUnificado>()
+                val vistos = mutableSetOf<String>()
+
+                // 1. Clientes de la Base de Datos
+                dbClients.forEach { db ->
+                    val c = db.toCliente()
+                    val (ultimo, fecha) = calcularUltimoServicio(c.nombre, movimientos, tasks)
+                    unificados.add(
+                        ClienteUnificado(
+                            id = c.id,
+                            nombre = c.nombre,
+                            telefono = c.telefono,
+                            direccion = c.direccion,
+                            notas = c.notas,
+                            empresa = c.empresa,
+                            cuitDni = c.cuitDni,
+                            condicionFiscal = c.condicionFiscal,
+                            esDeAgenda = false,
+                            ultimoServicio = ultimo,
+                            fechaUltimoServicio = fecha,
+                            realId = db.id
+                        )
+                    )
+                    vistos.add(c.nombre.lowercase())
+                    if (c.telefono.isNotBlank()) vistos.add(c.telefono.filter(Char::isDigit))
+                }
+
+                // 2. Contactos de la Agenda (si no están en DB)
+                contacts.forEach { contact ->
+                    val normalizedName = contact.name.lowercase()
+                    val normalizedPhone = contact.phoneNumber.filter(Char::isDigit)
+                    
+                    if (normalizedName !in vistos && normalizedPhone !in vistos) {
+                        unificados.add(
+                            ClienteUnificado(
+                                id = contact.name.hashCode(),
+                                nombre = contact.name,
+                                telefono = contact.phoneNumber,
+                                esDeAgenda = true
+                            )
+                        )
+                    }
+                }
+
+                // 3. Filtrado por Búsqueda
+                if (query.isBlank()) unificados
+                else unificados.filter { 
+                    it.nombre.contains(query, ignoreCase = true) || 
+                    it.telefono.contains(query) || 
+                    it.empresa.contains(query, ignoreCase = true)
+                }
+            }.collect { filtered ->
+                _uiState.update { it.copy(clientesUnificados = filtered) }
+            }
+        }
+    }
+
+    private fun calcularUltimoServicio(
+        nombre: String, 
+        movimientos: List<MovimientoEntity>, 
+        tasks: List<TaskEntity>
+    ): Pair<String, String> {
+        val mov = movimientos.filter { it.concepto.contains(nombre, ignoreCase = true) }
+            .maxByOrNull { it.createdAt }
+        val tsk = tasks.filter { it.title.contains(nombre, ignoreCase = true) && it.isCompleted }
+            .maxByOrNull { it.createdAt }
+        
+        return when {
+            mov != null && tsk != null -> {
+                if (mov.createdAt > tsk.createdAt) mov.concepto to mov.fecha
+                else tsk.title to java.text.SimpleDateFormat("dd/MM/yyyy", Locale("es", "AR")).format(java.util.Date(tsk.createdAt))
+            }
+            mov != null -> mov.concepto to mov.fecha
+            tsk != null -> tsk.title to java.text.SimpleDateFormat("dd/MM/yyyy", Locale("es", "AR")).format(java.util.Date(tsk.createdAt))
+            else -> "Sin registros previos" to ""
+        }
+    }
+
+    fun setClientSearchQuery(query: String) {
+        _uiState.update { it.copy(clientSearchQuery = query) }
+    }
+
+    fun loadContacts() = viewModelScope.launch {
+        if (androidx.core.content.ContextCompat.checkSelfPermission(getApplication(), android.Manifest.permission.READ_CONTACTS) != android.content.pm.PackageManager.PERMISSION_GRANTED) return@launch
+        try {
+            val contacts = contactsRepo.getAllContacts()
+            _uiState.update { it.copy(allContacts = contacts) }
+        } catch (e: Exception) {}
+    }
+
+    private suspend fun obtenerOActualizarCliente(nombreVoz: String?): Pair<String, String> {
+        if (nombreVoz == null) return "Cliente Taller" to ""
+        
+        var clienteNombre = nombreVoz
+        var mensajeSugerencia = ""
+        val busquedaLimpia = nombreVoz.lowercase()
+        val palabrasBusqueda = busquedaLimpia.split(" ").filter { it.length > 2 }
+        
+        // Unificar lista de candidatos (DB + Contactos)
+        val candidatos = (_uiState.value.clientes.map { it.nombre to "DB" } + 
+                         _uiState.value.allContacts.map { it.name to "Contact" })
+        
+        // Buscar el que tenga más coincidencia de palabras
+        val mejorCoincidencia = candidatos.map { (nombre, origen) ->
+            val nombreLow = nombre.lowercase()
+            val coincidencias = palabrasBusqueda.count { nombreLow.contains(it) }
+            Triple(nombre, origen, coincidencias)
+        }.filter { it.third > 0 }
+         .maxByOrNull { it.third }
+
+        if (mejorCoincidencia != null && mejorCoincidencia.third >= (palabrasBusqueda.size.coerceAtMost(1))) {
+            if (mejorCoincidencia.first.lowercase() != busquedaLimpia) {
+                mensajeSugerencia = "Entendí $nombreVoz, pero lo agendé para ${mejorCoincidencia.first}. "
+            }
+            clienteNombre = mejorCoincidencia.first
+
+            // Vinculación automática de Teléfono desde Contactos
+            val telContacto = _uiState.value.allContacts.find { it.name == mejorCoincidencia.first }?.phoneNumber
+            if (telContacto != null) {
+                val existente = jarvisDao.findClienteByNombre(clienteNombre)
+                if (existente == null) {
+                    jarvisDao.insertCliente(ClienteEntity(nombre = clienteNombre, telefono = telContacto))
+                } else if (existente.telefono.isBlank()) {
+                    jarvisDao.insertCliente(existente.copy(telefono = telContacto))
+                }
+            }
+        } else {
+            // Si no hay coincidencia, crear nuevo cliente si no existe
+            val existente = jarvisDao.findClienteByNombre(clienteNombre)
+            if (existente == null) {
+                jarvisDao.insertCliente(
+                    ClienteEntity(
+                        id = UUID.randomUUID().toString(),
+                        nombre = clienteNombre,
+                        direccion = "La Carlota",
+                        notas = "Registrado por voz"
+                    )
+                )
+            }
+        }
+        return clienteNombre to mensajeSugerencia
     }
 
     // --- Funciones del Motor Spark vinculadas a la UI Jarvis ---
 
     fun startListening(context: Context) {
+        // 1. Evitar colisión con TTS
+        if (_uiState.value.isSpeaking) return
+
+        // 2. Liberar Jarvis si está activo para evitar competencia de hardware
+        context.stopService(Intent(context, JarvisVoiceService::class.java))
+
+        // 3. Reiniciar el reconocedor para asegurar limpieza de hardware (Directive Ulefone)
+        speechRecognizer?.stopListening()
+        speechRecognizer?.destroy()
+        initSpeechRecognizer(context)
+
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, "es-AR")
@@ -165,44 +350,8 @@ internal class MainViewModel(application: Application) : AndroidViewModel(applic
 
             when (resultado.tipo) {
                 TipoComandoVoz.INGRESO_TRABAJO -> {
+                    val (clienteNombre, mensajeSugerencia) = obtenerOActualizarCliente(resultado.cliente)
                     val montoTotal = resultado.monto
-                    var clienteNombre = resultado.cliente ?: "Cliente Taller"
-                    var mensajeSugerencia = ""
-
-                    // 1. Búsqueda Inteligente de Cliente (Fuzzy Search por palabras)
-                    if (resultado.cliente != null) {
-                        val busquedaLimpia = resultado.cliente.lowercase()
-                        val palabrasBusqueda = busquedaLimpia.split(" ").filter { it.length > 2 }
-                        
-                        // Unificar lista de candidatos (DB + Contactos)
-                        val candidatos = (_uiState.value.clientes.map { it.nombre to "DB" } + 
-                                         _uiState.value.allContacts.map { it.name to "Contact" })
-                        
-                        // Buscar el que tenga más coincidencia de palabras
-                        val mejorCoincidencia = candidatos.map { (nombre, origen) ->
-                            val nombreLow = nombre.lowercase()
-                            val coincidencias = palabrasBusqueda.count { nombreLow.contains(it) }
-                            Triple(nombre, origen, coincidencias)
-                        }.filter { it.third > 0 }
-                         .maxByOrNull { it.third }
-
-                        if (mejorCoincidencia != null && mejorCoincidencia.third >= (palabrasBusqueda.size.coerceAtMost(1))) {
-                            if (mejorCoincidencia.first.lowercase() != busquedaLimpia) {
-                                mensajeSugerencia = "Entendí $clienteNombre, pero lo agendé para ${mejorCoincidencia.first}. "
-                            }
-                            clienteNombre = mejorCoincidencia.first
-                        } else {
-                            // Si no hay coincidencia, crear nuevo cliente
-                            jarvisDao.insertCliente(
-                                ClienteEntity(
-                                    id = UUID.randomUUID().toString(),
-                                    nombre = clienteNombre,
-                                    direccion = "La Carlota",
-                                    notas = "Registrado por voz"
-                                )
-                            )
-                        }
-                    }
 
                     // 2. Guardar en Movimientos de Jarvis
                     jarvisDao.insertMovimiento(
@@ -271,9 +420,10 @@ internal class MainViewModel(application: Application) : AndroidViewModel(applic
                 }
 
                 TipoComandoVoz.PRESUPUESTO -> {
+                    val (clienteNombre, mensajeSugerencia) = obtenerOActualizarCliente(resultado.cliente)
                     jarvisDao.insertFactura(
                         FacturaEntity(
-                            cliente = resultado.cliente ?: "Presupuesto",
+                            cliente = clienteNombre,
                             concepto = resultado.concepto,
                             importe = resultado.monto,
                             vencimiento = fechaActual,
@@ -281,7 +431,7 @@ internal class MainViewModel(application: Application) : AndroidViewModel(applic
                             entregado = 0.0
                         )
                     )
-                    val mensajeVoz = "Presupuesto guardado por ${resultado.monto.toInt()} pesos."
+                    val mensajeVoz = "${mensajeSugerencia}Presupuesto guardado para $clienteNombre por ${resultado.monto.toInt()} pesos."
                     _uiState.update { it.copy(feedbackMessage = mensajeVoz) }
                     speakNatural(mensajeVoz)
                 }
@@ -313,7 +463,12 @@ internal class MainViewModel(application: Application) : AndroidViewModel(applic
     fun eliminarMovimiento(id: Int) = viewModelScope.launch { jarvisDao.deleteMovimiento(id.toString()) }
     fun crearTarea(desc: String, fecha: String, hora: String) = 
         viewModelScope.launch { taskDao.insertTask(TaskEntity(title = desc, isCompleted = false)) }
-    fun completarTarea(id: String) = viewModelScope.launch { taskDao.updateTaskStatus(id, true) }
+    fun completarTarea(id: Int) = viewModelScope.launch {
+        val realId = _uiState.value.tareas.find { it.id == id }?.realId
+        if (realId != null) {
+            taskDao.updateTaskStatus(realId, true)
+        }
+    }
 
     // --- Helpers y Mappers ---
 
@@ -345,7 +500,13 @@ internal class MainViewModel(application: Application) : AndroidViewModel(applic
         } catch (e: Exception) {}
     }
     override fun onLocationChanged(l: Location) {}
-    override fun onCleared() { super.onCleared(); textToSpeech?.shutdown(); speechRecognizer?.destroy() }
+    override fun onCleared() { 
+        super.onCleared()
+        textToSpeech?.stop()
+        textToSpeech?.shutdown()
+        speechRecognizer?.stopListening()
+        speechRecognizer?.destroy() 
+    }
 
     private fun getStartOfDayTimestamp(): Long = Calendar.getInstance().apply {
         set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)

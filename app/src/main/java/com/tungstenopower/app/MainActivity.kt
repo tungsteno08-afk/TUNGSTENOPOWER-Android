@@ -8,6 +8,7 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.viewModels
@@ -64,6 +65,8 @@ class MainActivity : FragmentActivity() {
         if (esDebug) {
             sesion.autenticado = true
         }
+
+        checkAndRequestAllPermissions()
 
         biometricPrompt = BiometricPrompt(
             this,
@@ -153,6 +156,58 @@ class MainActivity : FragmentActivity() {
                 .build()
         )
     }
+
+    private val requestPermissionsLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        if (results[Manifest.permission.READ_CONTACTS] == true) {
+            masterViewModel.loadContacts()
+        }
+        // Si se concedió la ubicación pero falta el permiso en segundo plano (Android 10+)
+        if (results[Manifest.permission.ACCESS_FINE_LOCATION] == true || results[Manifest.permission.ACCESS_COARSE_LOCATION] == true) {
+            checkAndRequestBackgroundLocation()
+        }
+    }
+
+    private val backgroundLocationLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            Log.i("MainActivity", "Permiso de ubicación en segundo plano concedido")
+        }
+    }
+
+    private fun checkAndRequestAllPermissions() {
+        val permissions = mutableListOf(
+            Manifest.permission.RECORD_AUDIO,
+            Manifest.permission.READ_CONTACTS,
+            Manifest.permission.ACCESS_FINE_LOCATION,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            permissions.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        
+        val missingPermissions = permissions.filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
+        
+        if (missingPermissions.isNotEmpty()) {
+            requestPermissionsLauncher.launch(missingPermissions.toTypedArray())
+        } else {
+            masterViewModel.loadContacts()
+            checkAndRequestBackgroundLocation()
+        }
+    }
+
+    private fun checkAndRequestBackgroundLocation() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_BACKGROUND_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+                // En Android 11+ el usuario debe elegir "Permitir siempre" en los ajustes
+                backgroundLocationLauncher.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+            }
+        }
+    }
 }
 
 @Composable
@@ -206,6 +261,15 @@ private fun ContenidoTareasJarvis(onVerDiagnostico: () -> Unit, viewModel: MainV
     var estadoJarvis by remember { mutableStateOf("inactive") }
     var modoConduccionActivo by remember { mutableStateOf(false) }
 
+    // Lanzador de permisos para el Servicio/Voz
+    val lanzadorPermisosJarvis = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { resultados ->
+        if (resultados[Manifest.permission.RECORD_AUDIO] == true) {
+            viewModel.startListening(context)
+        }
+    }
+
     TungstenoDashboardNuevo(
         pendientes = tareas.count { !it.completada },
         tareasPendientes = tareas.filter { !it.completada }.map {
@@ -215,6 +279,9 @@ private fun ContenidoTareasJarvis(onVerDiagnostico: () -> Unit, viewModel: MainV
             TrabajoVista(it.id, it.descripcion, it.hora, it.cliente, it.equipo, it.completada, it.fecha, DatosTecnicosTrabajo())
         },
         clientes = clientes,
+        clientesUnificados = uiState.clientesUnificados,
+        clientSearchQuery = uiState.clientSearchQuery,
+        onClientSearchQueryChange = { viewModel.setClientSearchQuery(it) },
         equipos = equipos,
         facturas = facturas,
         nombresModulos = nombresModulos,
@@ -228,7 +295,14 @@ private fun ContenidoTareasJarvis(onVerDiagnostico: () -> Unit, viewModel: MainV
         onConsumirSolicitudClienteVoz = {},
         solicitudSeccionVoz = null,
         onConsumirSolicitudSeccionVoz = {},
-        onVoz = { viewModel.startListening(context) },
+        onVoz = {
+            val p = Manifest.permission.RECORD_AUDIO
+            if (ContextCompat.checkSelfPermission(context, p) == PackageManager.PERMISSION_GRANTED) {
+                viewModel.startListening(context)
+            } else {
+                lanzadorPermisosJarvis.launch(arrayOf(p))
+            }
+        },
         onGuardarNombres = {},
         onAgregarMovimiento = { tipo, concepto, importe, fecha -> viewModel.agregarMovimiento(tipo, concepto, importe, fecha) },
         onEliminarMovimiento = { id -> viewModel.eliminarMovimiento(id) },
@@ -238,7 +312,7 @@ private fun ContenidoTareasJarvis(onVerDiagnostico: () -> Unit, viewModel: MainV
         onCrearTarea = { desc, fecha, hora -> viewModel.crearTarea(desc, fecha, hora) },
         onAlternarHerramienta = { _, _ -> },
         onCrearTrabajoEquipo = { _ -> },
-        onCompletarTarea = { id -> viewModel.completarTarea(id.toString()        onCompletarTarea = { id -> viewModel.completarTarea(id.toString()) },
+        onCompletarTarea = { id -> viewModel.completarTarea(id) },
         onEditarTarea = { _, _, _, _ -> },
         onReabrirTarea = { _ -> },
         onGuardarCliente = { c -> viewModel.guardarCliente(cliente = c) },
